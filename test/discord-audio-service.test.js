@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
-const { describe, test } = require('node:test');
+const { afterEach, beforeEach, describe, mock, test } = require('node:test');
 const { AudioPlayerStatus } = require('@discordjs/voice');
 const { createDiscordAudioService } = require('../server/services/discordAudio');
 const { createSpy } = require('../test-support/http');
@@ -362,5 +362,151 @@ describe('Discord audio service', () => {
     } finally {
       console.error = originalError;
     }
+  });
+});
+
+describe('Fades between tracks', () => {
+  const previousFade = process.env.FADE_SECONDS;
+
+  beforeEach(() => {
+    process.env.FADE_SECONDS = '1';
+    mock.timers.enable({ apis: ['setInterval', 'Date'] });
+  });
+
+  afterEach(() => {
+    mock.timers.reset();
+    if (previousFade === undefined) delete process.env.FADE_SECONDS;
+    else process.env.FADE_SECONDS = previousFade;
+  });
+
+  const lastVolume = resource => resource.volume.setVolume.calls.at(-1)[0];
+
+  async function advance(ms) {
+    for (let elapsed = 0; elapsed < ms; elapsed += 50) {
+      mock.timers.tick(50);
+      await nextTurn();
+    }
+  }
+
+  test('a new track waits for the fade-out and then fades in', async () => {
+    const { service, resources } = createHarness();
+    await service.playAudioInDiscord('first.mp3', CHANNEL_ONE);
+    assert.deepEqual(resources[0].volume.setVolume.calls, [[0.5]]);
+
+    const switching = service.playAudioInDiscord('second.mp3', CHANNEL_ONE);
+    await nextTurn();
+    await advance(500);
+    assert.equal(resources.length, 1);
+    assert.equal(lastVolume(resources[0]), 0.125);
+
+    await advance(500);
+    assert.equal(await switching, true);
+    assert.equal(lastVolume(resources[0]), 0);
+    assert.equal(resources[1].source, 'virtual/audio/second.mp3');
+    assert.equal(resources[1].volume.setVolume.calls[0][0], 0);
+
+    await advance(1000);
+    assert.equal(lastVolume(resources[1]), 0.5);
+    assert.deepEqual(service.getVolume(CHANNEL_ONE), { volume: 0.5 });
+    service.shutdown();
+  });
+
+  test('the most recent request wins while a fade-out is running', async () => {
+    const { service, resources } = createHarness();
+    await service.playAudioInDiscord('first.mp3', CHANNEL_ONE);
+    const skipped = service.playAudioInDiscord('skipped.mp3', CHANNEL_ONE);
+    await nextTurn();
+    await advance(500);
+    const wanted = service.playAudioInDiscord('wanted.mp3', CHANNEL_ONE);
+    await nextTurn();
+    await advance(500);
+
+    assert.deepEqual(await Promise.all([skipped, wanted]), [true, true]);
+    assert.deepEqual(resources.map(item => item.source), [
+      'virtual/audio/first.mp3', 'virtual/audio/wanted.mp3'
+    ]);
+    service.shutdown();
+  });
+
+  test('stop cancels a pending switch and the next track starts at full volume', async () => {
+    const { service, resources } = createHarness();
+    await service.playAudioInDiscord('first.mp3', CHANNEL_ONE);
+    const switching = service.playAudioInDiscord('second.mp3', CHANNEL_ONE);
+    await nextTurn();
+    await advance(500);
+    service.stopAudioInDiscord(CHANNEL_ONE);
+    assert.equal(await switching, true);
+    assert.equal(resources.length, 1);
+    assert.equal(service.isPlaying(CHANNEL_ONE), false);
+
+    await service.playAudioInDiscord('third.mp3', CHANNEL_ONE);
+    assert.deepEqual(resources[1].volume.setVolume.calls, [[0.5]]);
+    service.shutdown();
+  });
+
+  test('a track ending during its fade-out starts the chosen track, not the queue', async () => {
+    const { service, players, resources } = createHarness();
+    await service.playAudioInDiscord('first.mp3', CHANNEL_ONE);
+    service.addToQueue(CHANNEL_ONE, 'queued.mp3');
+    const switching = service.playAudioInDiscord('chosen.mp3', CHANNEL_ONE);
+    await nextTurn();
+    await advance(200);
+    players[0].finish();
+    assert.equal(await switching, true);
+    assert.equal(resources.at(-1).source, 'virtual/audio/chosen.mp3');
+    assert.deepEqual(service.getQueue(CHANNEL_ONE), ['queued.mp3']);
+    service.shutdown();
+  });
+
+  test('a track fades out as it ends only when the queue will advance', async () => {
+    const { service, players, resources } = createHarness();
+    await service.playAudioInDiscord('first.mp3', CHANNEL_ONE);
+    await nextTurn();
+    resources[0].playbackDuration = 9000;
+    await advance(500);
+    assert.equal(lastVolume(resources[0]), 0.5);
+
+    service.addToQueue(CHANNEL_ONE, 'next.mp3');
+    await advance(1250);
+    assert.equal(lastVolume(resources[0]), 0);
+
+    service.toggleRepeat(CHANNEL_ONE);
+    await advance(1250);
+    assert.equal(lastVolume(resources[0]), 0.5);
+
+    service.toggleRepeat(CHANNEL_ONE);
+    await advance(1250);
+    players[0].finish();
+    await nextTurn();
+    await nextTurn();
+    assert.equal(resources[1].source, 'virtual/audio/next.mp3');
+    assert.equal(resources[1].volume.setVolume.calls[0][0], 0);
+    await advance(1000);
+    assert.equal(lastVolume(resources[1]), 0.5);
+    service.shutdown();
+  });
+
+  test('volume changes and sound effects respect a fade in progress', async () => {
+    const { service, resources } = createHarness();
+    await service.playAudioInDiscord('first.mp3', CHANNEL_ONE);
+    const switching = service.playAudioInDiscord('second.mp3', CHANNEL_ONE);
+    await nextTurn();
+    await advance(500);
+    service.setCurrentVolume(CHANNEL_ONE, 1);
+    await service.playAudioInDiscord('!noises/thunder.wav', CHANNEL_ONE);
+    assert.equal(resources[1].volume.setVolume.calls[0][0], 0.25);
+    await advance(500);
+    assert.equal(await switching, true);
+    await advance(1000);
+    assert.equal(lastVolume(resources[2]), 1);
+    service.shutdown();
+  });
+
+  test('an invalid fade setting switches instantly', async () => {
+    process.env.FADE_SECONDS = 'soon';
+    const { service, resources } = createHarness();
+    await service.playAudioInDiscord('first.mp3', CHANNEL_ONE);
+    await service.playAudioInDiscord('second.mp3', CHANNEL_ONE);
+    assert.deepEqual(resources[1].volume.setVolume.calls, [[0.5]]);
   });
 });

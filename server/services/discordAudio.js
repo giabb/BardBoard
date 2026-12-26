@@ -30,6 +30,10 @@ const musicmetadata = require('music-metadata');
 const { AUDIO_DIR } = require('../constants');
 const { resolveAudioPath, hasAllowedExt } = require('../utils/path');
 
+const MAX_FADE_SECONDS = 10;
+const FADE_STEP_MS = 50;
+const FADE_MONITOR_MS = 250;
+
 function createDiscordAudioService(discordClient, dependencies = {}) {
   const joinVoiceChannelImpl = dependencies.joinVoiceChannel || joinVoiceChannel;
   const createAudioPlayerImpl = dependencies.createAudioPlayer || createAudioPlayer;
@@ -51,12 +55,99 @@ function createDiscordAudioService(discordClient, dependencies = {}) {
   const pausedElapsed = new Map();
   const playbackMode = new Map();
   const queueByGuild = new Map();
+  const fadeLevels = new Map();
+  const activeFades = new Map();
+  const fadeMonitors = new Map();
+  const pendingSwitches = new Map();
 
   function getChannel(channelId) {
     return discordClient.channels.cache.get(channelId);
   }
 
+  function getFadeSeconds() {
+    const configured = Number(process.env.FADE_SECONDS || '0');
+    if (!Number.isFinite(configured)) return 0;
+    return Math.min(MAX_FADE_SECONDS, Math.max(0, configured));
+  }
+
+  function getFadeLevel(guildId) {
+    return fadeLevels.get(guildId) ?? 1;
+  }
+
+  // The fade level moves linearly from 0 to 1; squaring it sounds more even to the ear.
+  function getEffectiveVolume(guildId) {
+    const volume = currentVolume.get(guildId) ?? 0.5;
+    return volume * (getFadeLevel(guildId) ** 2);
+  }
+
+  function setFadeLevel(guildId, level) {
+    fadeLevels.set(guildId, level);
+    activeAudioResources.get(guildId)?.volume?.setVolume(getEffectiveVolume(guildId));
+  }
+
+  function cancelFade(guildId) {
+    const fade = activeFades.get(guildId);
+    if (!fade) return;
+    clearInterval(fade.timer);
+    activeFades.delete(guildId);
+    fade.resolve();
+  }
+
+  // Resolves when the fade finishes or is cancelled.
+  function fadeTo(guildId, target, seconds) {
+    cancelFade(guildId);
+    const start = getFadeLevel(guildId);
+    if (start === target) return Promise.resolve();
+    if (seconds <= 0) {
+      setFadeLevel(guildId, target);
+      return Promise.resolve();
+    }
+
+    return new Promise(resolve => {
+      const startedAt = Date.now();
+      const timer = setInterval(() => {
+        const progress = Math.min(1, (Date.now() - startedAt) / (seconds * 1000));
+        setFadeLevel(guildId, start + ((target - start) * progress));
+        if (progress === 1) cancelFade(guildId);
+      }, FADE_STEP_MS);
+      activeFades.set(guildId, { timer, resolve, target });
+    });
+  }
+
+  function clearFadeState(guildId) {
+    clearInterval(fadeMonitors.get(guildId));
+    fadeMonitors.delete(guildId);
+    cancelFade(guildId);
+    fadeLevels.delete(guildId);
+  }
+
+  // Fades a track out as it ends, but only when the queue will replace it.
+  function startFadeMonitor(guildId, fileName, player) {
+    const fadeSeconds = getFadeSeconds();
+    if (!fadeSeconds) return;
+
+    let duration = 0;
+    let endingFade = false;
+    getTrackDuration(fileName).then(value => { duration = value; });
+
+    const timer = setInterval(() => {
+      if (!duration || pendingSwitches.has(guildId)) return;
+      if (player.state.status !== AudioPlayerStatus.Playing) return;
+
+      const remaining = duration - getElapsedSeconds(guildId);
+      const willAdvance = !repeatEnabled.get(guildId) && Boolean(queueByGuild.get(guildId)?.length);
+      const shouldFade = willAdvance && remaining <= fadeSeconds;
+      if (shouldFade === endingFade) return;
+
+      endingFade = shouldFade;
+      if (shouldFade) void fadeTo(guildId, 0, Math.max(0, remaining));
+      else void fadeTo(guildId, 1, fadeSeconds * (1 - getFadeLevel(guildId)));
+    }, FADE_MONITOR_MS);
+    fadeMonitors.set(guildId, timer);
+  }
+
   function cleanupPlayerOnly(guildId) {
+    clearFadeState(guildId);
     const player = activeAudioPlayers.get(guildId);
     if (player) {
       try {
@@ -76,6 +167,7 @@ function createDiscordAudioService(discordClient, dependencies = {}) {
   }
 
   function cleanupResources(guildId) {
+    pendingSwitches.delete(guildId);
     cleanupPlayerOnly(guildId);
     const connection = activeConnections.get(guildId);
     if (connection) {
@@ -289,8 +381,7 @@ function createDiscordAudioService(discordClient, dependencies = {}) {
       metadata: { title: currentFile }
     });
 
-    const volume = currentVolume.get(guildId) ?? 0.5;
-    resource.volume.setVolume(volume);
+    resource.volume.setVolume(getEffectiveVolume(guildId));
 
     setPlaybackResource(guildId, resource, ffmpeg, offsetSecs);
     pausedState.set(guildId, false);
@@ -348,18 +439,18 @@ function createDiscordAudioService(discordClient, dependencies = {}) {
     return false;
   }
 
-  async function playNextFromQueue(channelId) {
+  async function playNextFromQueue(channelId, options) {
     const queue = getQueue(channelId);
     if (!queue) return false;
     while (queue.length > 0) {
       const next = queue.shift();
-      const ok = await playAudioInDiscord(next, channelId);
+      const ok = await playAudioInDiscord(next, channelId, options);
       if (ok) return true;
     }
     return false;
   }
 
-  async function playAudioInDiscord(fileName, channelId) {
+  async function playAudioInDiscord(fileName, channelId, { fadeIn = false } = {}) {
     await sodiumReady;
     const channel = getChannel(channelId);
     if (!channel) return false;
@@ -374,8 +465,20 @@ function createDiscordAudioService(discordClient, dependencies = {}) {
         if (ok) return true;
       }
 
+      const fadeSeconds = isNoise ? 0 : getFadeSeconds();
       const existingPlayer = activeAudioPlayers.get(channel.guild.id);
-      if (existingPlayer) {
+      const replacesMusic = Boolean(existingPlayer) && playbackMode.get(channel.guild.id) === 'main';
+
+      // The newest request wins: an older one still fading out must not start its track.
+      const request = Symbol(fileName);
+      pendingSwitches.set(channel.guild.id, request);
+      if (fadeSeconds && replacesMusic && existingPlayer.state.status === AudioPlayerStatus.Playing) {
+        await fadeTo(channel.guild.id, 0, fadeSeconds * getFadeLevel(channel.guild.id));
+        if (pendingSwitches.get(channel.guild.id) !== request) return true;
+      }
+      pendingSwitches.delete(channel.guild.id);
+
+      if (activeAudioPlayers.has(channel.guild.id)) {
         cleanupPlayerOnly(channel.guild.id);
       }
 
@@ -418,8 +521,9 @@ function createDiscordAudioService(discordClient, dependencies = {}) {
 
       const resource = createAudioResourceImpl(safePath, { inlineVolume: true });
 
-      const volume = currentVolume.get(channel.guild.id) ?? 0.5;
-      resource.volume.setVolume(volume);
+      const shouldFadeIn = fadeSeconds > 0 && (fadeIn || replacesMusic);
+      if (shouldFadeIn) fadeLevels.set(channel.guild.id, 0);
+      resource.volume.setVolume(getEffectiveVolume(channel.guild.id));
 
       connection.subscribe(player);
       activeAudioPlayers.set(channel.guild.id, player);
@@ -428,6 +532,11 @@ function createDiscordAudioService(discordClient, dependencies = {}) {
 
       player.on('stateChange', async (oldState, newState) => {
         if (newState.status === AudioPlayerStatus.Idle) {
+          if (pendingSwitches.has(channel.guild.id)) {
+            // The track ended while fading out for another one, which can start now.
+            cancelFade(channel.guild.id);
+            return;
+          }
           const mode = playbackMode.get(channel.guild.id) || 'main';
           if (mode === 'noise') {
             cleanupPlayerOnly(channel.guild.id);
@@ -442,12 +551,12 @@ function createDiscordAudioService(discordClient, dependencies = {}) {
                 return;
               }
               const newResource = createAudioResourceImpl(repeatPath, { inlineVolume: true });
-              newResource.volume.setVolume(currentVolume.get(channel.guild.id) ?? 0.5);
+              newResource.volume.setVolume(getEffectiveVolume(channel.guild.id));
               setPlaybackResource(channel.guild.id, newResource);
               player.play(newResource);
             }
           } else {
-            const ok = await playNextFromQueue(channel.id);
+            const ok = await playNextFromQueue(channel.id, { fadeIn: true });
             if (ok) return;
             cleanupPlayerOnly(channel.guild.id);
           }
@@ -457,6 +566,10 @@ function createDiscordAudioService(discordClient, dependencies = {}) {
       const playbackStarted = waitForPlaybackStart(player, resource);
       player.play(resource);
       await playbackStarted;
+      if (!isNoise && activeAudioPlayers.get(channel.guild.id) === player && !pendingSwitches.has(channel.guild.id)) {
+        if (shouldFadeIn) void fadeTo(channel.guild.id, 1, fadeSeconds);
+        startFadeMonitor(channel.guild.id, fileName, player);
+      }
       return true;
     } catch (error) {
       console.error('Error in playAudioInDiscord:', error);
@@ -502,6 +615,7 @@ function createDiscordAudioService(discordClient, dependencies = {}) {
   function stopAudioInDiscord(channelId) {
     const channel = getChannel(channelId);
     if (channel) {
+      pendingSwitches.delete(channel.guild.id);
       cleanupPlayerOnly(channel.guild.id);
       return true;
     }
@@ -576,7 +690,7 @@ function createDiscordAudioService(discordClient, dependencies = {}) {
     if (player) {
       const resource = player.state.resource;
       if (resource && resource.volume) {
-        resource.volume.setVolume(volume);
+        resource.volume.setVolume(getEffectiveVolume(guildId));
       }
     }
     return true;
@@ -598,7 +712,6 @@ function createDiscordAudioService(discordClient, dependencies = {}) {
     const player = activeAudioPlayers.get(guildId);
     if (!fileName || !player) return false;
 
-    const volume = currentVolume.get(guildId) ?? 0.5;
     const filePath = resolveAudioPathImpl(fileName);
     if (!filePath) return false;
 
@@ -621,7 +734,7 @@ function createDiscordAudioService(discordClient, dependencies = {}) {
       metadata: { title: fileName }
     });
 
-    resource.volume.setVolume(volume);
+    resource.volume.setVolume(getEffectiveVolume(guildId));
 
     setPlaybackResource(guildId, resource, ffmpeg, offsetSecs);
 
@@ -637,6 +750,21 @@ function createDiscordAudioService(discordClient, dependencies = {}) {
     return true;
   }
 
+  async function getTrackDuration(fileName) {
+    let duration = trackDurations.get(fileName);
+    if (duration === undefined) {
+      try {
+        const safePath = resolveAudioPathImpl(fileName);
+        const metadata = await parseAudioMetadata(safePath);
+        duration = metadata.format.duration || 0;
+      } catch {
+        duration = 0;
+      }
+      trackDurations.set(fileName, duration);
+    }
+    return duration;
+  }
+
   async function nowPlaying(channelId) {
     const channel = getChannel(channelId);
     if (!channel) return { song: null, elapsed: 0, duration: 0, paused: false, playing: false };
@@ -645,18 +773,10 @@ function createDiscordAudioService(discordClient, dependencies = {}) {
     const fileName = currentAudioFile.get(guildId) || null;
     if (!fileName) return { song: null, elapsed: 0, duration: 0, paused: false, playing: false };
 
-    let duration = trackDurations.get(fileName);
-    if (duration === undefined) {
-      try {
-        const safePath = resolveAudioPathImpl(fileName);
-        if (!safePath) return { song: null, elapsed: 0, duration: 0, paused: false, playing: false };
-        const metadata = await parseAudioMetadata(safePath);
-        duration = metadata.format.duration || 0;
-      } catch {
-        duration = 0;
-      }
-      trackDurations.set(fileName, duration);
+    if (!trackDurations.has(fileName) && !resolveAudioPathImpl(fileName)) {
+      return { song: null, elapsed: 0, duration: 0, paused: false, playing: false };
     }
+    const duration = await getTrackDuration(fileName);
 
     let elapsed;
     const isPaused = pausedState.get(guildId) || false;
