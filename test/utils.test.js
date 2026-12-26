@@ -88,6 +88,8 @@ describe('environment configuration', () => {
     assert.match(validateInput({ RATE_LIMIT_AUDIO: '-1' }, items).error, /Invalid integer/);
     assert.match(validateInput({ RATE_LIMIT_AUDIO: '1.5' }, items).error, /Invalid integer/);
     assert.match(validateInput({ NOISES_VOLUME: '10.1' }, items).error, /Invalid number/);
+    assert.match(validateInput({ FADE_SECONDS: '11' }, items).error, /Invalid number/);
+    assert.deepEqual(validateInput({ FADE_SECONDS: '2.5' }, items), { values: { FADE_SECONDS: '2.5' } });
     assert.deepEqual(validateInput({ AUTH_ADMIN_PASS: '' }, items), { values: {} });
     assert.match(validateInput({ AUTH_ADMIN_USER: 'x'.repeat(2049) }, items).error, /Value too long/);
   });
