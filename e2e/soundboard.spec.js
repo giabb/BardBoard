@@ -302,6 +302,34 @@ test('queueing a track updates the visible playlist', async ({ page }) => {
   expect(state.playlist).toEqual(['intro.mp3']);
 });
 
+test('queueing a category appends all its tracks without collapsing it', async ({ page }) => {
+  const state = await mockSoundboard(page, {
+    initialPlaylist: ['intro.mp3'],
+    audio: {
+      root: ['intro.mp3'],
+      categories: { Combat: ['Combat/roar.ogg', 'Combat/clash.mp3'], Empty: [] }
+    }
+  });
+  await page.goto('/');
+  await expect(page.locator('.playlist-track')).toHaveText(['intro']);
+
+  await page.getByRole('button', { name: 'Queue category Combat' }).click();
+  await expect(page.locator('.playlist-track')).toHaveText(['intro', 'Combat / roar', 'Combat / clash']);
+  expect(state.playlist).toEqual(['intro.mp3', 'Combat/roar.ogg', 'Combat/clash.mp3']);
+  await expect(page.getByRole('button', { name: 'Play roar' })).toBeVisible();
+  await expect(page.locator('.category-header.collapsed')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Queue category Empty' })).toBeDisabled();
+});
+
+test('a failure while queueing a category is shown to the user', async ({ page }) => {
+  await mockSoundboard(page, { initialPlaylist: ['intro.mp3'], errorPath: '/api/playlist/set' });
+  await page.goto('/');
+
+  await page.getByRole('button', { name: 'Queue category Combat' }).click();
+  await expect(page.locator('#statusMessage')).toHaveText('Simulated API failure');
+  await expect(page.locator('.playlist-track')).toHaveText(['intro']);
+});
+
 test('playlist API failures are shown to the user', async ({ page }) => {
   await mockSoundboard(page, {
     initialPlaylist: ['intro.mp3'],
