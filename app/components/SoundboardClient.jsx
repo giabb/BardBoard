@@ -328,6 +328,23 @@ export default function SoundboardClient() {
     if (!res.ok) throw new Error(data.error || 'Queue operation failed');
     if (Array.isArray(data.queue)) setPlaylist(data.queue);
   };
+  const queueCategory = async name => {
+    if (!requireChannel()) return;
+    const files = audio.categories[name] || [];
+    if (!files.length) return;
+    try {
+      // Append to the server's queue, which may have advanced since the last refresh.
+      const current = await fetchApi('/api/playlist?channelId=' + encodeURIComponent(channelId));
+      const currentData = await parseJsonResponse(current);
+      if (!current.ok) throw new Error(currentData.error || 'Queue operation failed');
+      const res = await api.setPlaylist([...(currentData.queue || []), ...files], channelId);
+      const data = await parseJsonResponse(res);
+      if (!res.ok) throw new Error(data.error || 'Queue operation failed');
+      if (Array.isArray(data.queue)) setPlaylist(data.queue);
+    } catch (err) {
+      setStatus({ open: true, title: 'Error', message: err?.message || 'Queue operation failed.' });
+    }
+  };
   const setVolumeLocal = v => {
     setVolume(v);
     if (v > 0) lastNonZeroVolumeRef.current = v;
@@ -804,7 +821,7 @@ export default function SoundboardClient() {
             {Object.entries(filteredCategories).map(([name, files], i) => {
               const isCollapsed = !q && collapsed[name];
               const isCategoryDropTarget = categoryDropTarget === name;
-              return <div key={name}><h2 className={`category-header${isCollapsed ? ' collapsed' : ''}`} style={{ '--cat-color': COLORS[(i + 1) % COLORS.length] }} onClick={() => setCollapsed(prev => ({ ...prev, [name]: !prev[name] }))} onDragOver={e => handleCategoryDragOver(e, name, name)} onDrop={e => void handleCategoryDrop(e, name)} onDragLeave={e => { const nextTarget = e.relatedTarget; if (!e.currentTarget.contains(nextTarget) && categoryDropTarget === name) setCategoryDropTarget(''); }}><span>{name}</span><button className="cat-rename" type="button" aria-label={`Rename category ${name}`} data-tooltip="Rename Category" onClick={e => { e.stopPropagation(); openRenameCategory(name); }}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M12 20h9" /><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" /></svg></button><button className="cat-delete" type="button" aria-label={`Delete category ${name}`} data-tooltip="Delete Category" onClick={e => { e.stopPropagation(); confirmDeleteCategory(name); }}><TrashIcon /></button><svg className="cat-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polyline points="6 9 12 15 18 9" /></svg></h2><div className={`category-wrapper cat-colored${isCollapsed ? ' collapsed' : ''}${isCategoryDropTarget ? ' drop-target' : ''}`} style={{ '--cat-color': COLORS[(i + 1) % COLORS.length] }} onDragOver={e => handleCategoryDragOver(e, name, name)} onDrop={e => void handleCategoryDrop(e, name)} onDragLeave={e => { const nextTarget = e.relatedTarget; if (!e.currentTarget.contains(nextTarget) && categoryDropTarget === name) setCategoryDropTarget(''); }}><div className="category-inner">{files.length ? <div className="track-grid">{files.map(file => <TrackButton key={file} file={file} playing={stripExt(file) === nowTrack} onPlay={playTrack} onQueue={queueTrack} onRename={openRenameFile} onDelete={confirmDeleteFile} onDragStart={onTrackDragStart} onDragEnd={onTrackDragEnd} />)}</div> : <div className="category-empty">No tracks in this category yet.</div>}</div></div></div>;
+              return <div key={name}><h2 className={`category-header${isCollapsed ? ' collapsed' : ''}`} style={{ '--cat-color': COLORS[(i + 1) % COLORS.length] }} onClick={() => setCollapsed(prev => ({ ...prev, [name]: !prev[name] }))} onDragOver={e => handleCategoryDragOver(e, name, name)} onDrop={e => void handleCategoryDrop(e, name)} onDragLeave={e => { const nextTarget = e.relatedTarget; if (!e.currentTarget.contains(nextTarget) && categoryDropTarget === name) setCategoryDropTarget(''); }}><span>{name}</span><button className="cat-queue" type="button" aria-label={`Queue category ${name}`} data-tooltip="Add All to Playlist" disabled={!audio.categories[name]?.length} onClick={e => { e.stopPropagation(); void queueCategory(name); }}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M12 5v14" /><path d="M5 12h14" /></svg></button><button className="cat-rename" type="button" aria-label={`Rename category ${name}`} data-tooltip="Rename Category" onClick={e => { e.stopPropagation(); openRenameCategory(name); }}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M12 20h9" /><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" /></svg></button><button className="cat-delete" type="button" aria-label={`Delete category ${name}`} data-tooltip="Delete Category" onClick={e => { e.stopPropagation(); confirmDeleteCategory(name); }}><TrashIcon /></button><svg className="cat-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polyline points="6 9 12 15 18 9" /></svg></h2><div className={`category-wrapper cat-colored${isCollapsed ? ' collapsed' : ''}${isCategoryDropTarget ? ' drop-target' : ''}`} style={{ '--cat-color': COLORS[(i + 1) % COLORS.length] }} onDragOver={e => handleCategoryDragOver(e, name, name)} onDrop={e => void handleCategoryDrop(e, name)} onDragLeave={e => { const nextTarget = e.relatedTarget; if (!e.currentTarget.contains(nextTarget) && categoryDropTarget === name) setCategoryDropTarget(''); }}><div className="category-inner">{files.length ? <div className="track-grid">{files.map(file => <TrackButton key={file} file={file} playing={stripExt(file) === nowTrack} onPlay={playTrack} onQueue={queueTrack} onRename={openRenameFile} onDelete={confirmDeleteFile} onDragStart={onTrackDragStart} onDragEnd={onTrackDragEnd} />)}</div> : <div className="category-empty">No tracks in this category yet.</div>}</div></div></div>;
             })}
             {Boolean(draggedTrack) && (
               <div
